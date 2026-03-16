@@ -1,0 +1,147 @@
+name: Send new issue to nautiflow
+
+on:
+  issues:
+    types:
+      - opened
+      - reopened
+
+jobs:
+  notify-r2d2:
+    name: Trigger nautiflow
+    runs-on: ubuntu-latest
+
+    permissions:
+      issues: write
+      contents: read
+
+    steps:
+
+      # ── STEP 1: Get Azure access token ──────────────────────────────────────
+      - name: Get Azure access token
+        id: get_token
+        run: |
+          echo "=== Requesting Azure access token ==="
+
+          RESPONSE=$(curl -s -X POST \
+            "https://login.microsoftonline.com/${{ secrets.AZURE_TENANT_ID }}/oauth2/v2.0/token" \
+            -H "Content-Type: application/x-www-form-urlencoded" \
+            -d "grant_type=client_credentials" \
+            -d "client_id=${{ secrets.AZURE_CLIENT_ID }}" \
+            -d "client_secret=${{ secrets.AZURE_CLIENT_SECRET }}" \
+            -d "scope=https://ai.azure.com/.default")
+
+          TOKEN=$(echo "$RESPONSE" | jq -r '.access_token')
+
+          if [ "$TOKEN" = "null" ] || [ -z "$TOKEN" ]; then
+            echo "ERROR: Failed to get access token"
+            echo "$RESPONSE" | jq 'del(.access_token)'
+            exit 1
+          fi
+
+          echo "✅ Token acquired"
+          echo "token=$TOKEN" >> $GITHUB_OUTPUT
+
+      # ── STEP 2: Create a conversation ───────────────────────────────────────
+      # The Responses API requires a conversation ID to be created first
+      # when triggering a workflow agent
+      - name: Create conversation
+        id: create_conversation
+        run: |
+          echo "=== Creating conversation ==="
+
+          RESPONSE=$(curl -s -X POST \
+            "${{ secrets.FOUNDRY_PROJECT_ENDPOINT }}/conversations?api-version=2025-05-15-preview" \
+            -H "Authorization: Bearer ${{ steps.get_token.outputs.token }}" \
+            -H "aml-user-token: ${{ steps.get_token.outputs.token }}" \
+            -H "Content-Type: application/json" \
+            -d '{}')
+
+          echo "Conversation response:"
+          echo "$RESPONSE" | jq .
+
+          CONV_ID=$(echo "$RESPONSE" | jq -r '.id')
+
+          if [ "$CONV_ID" = "null" ] || [ -z "$CONV_ID" ]; then
+            echo "ERROR: Failed to create conversation"
+            exit 1
+          fi
+
+          echo "✅ Conversation created: $CONV_ID"
+          echo "conversation_id=$CONV_ID" >> $GITHUB_OUTPUT
+
+      # ── STEP 3: Send issue to nautiflow via Responses API ───────────────────
+      - name: Trigger nautiflow with issue
+        id: trigger_workflow
+        run: |
+          echo "=== Triggering nautiflow ==="
+
+          TOKEN="${{ steps.get_token.outputs.token }}"
+          CONV_ID="${{ steps.create_conversation.outputs.conversation_id }}"
+
+          # Build message payload with issue details and instructions
+          PAYLOAD=$(jq -n \
+            --arg repo "${{ github.repository }}" \
+            --arg num "${{ github.event.issue.number }}" \
+            --arg title "${{ github.event.issue.title }}" \
+            --arg author "${{ github.event.issue.user.login }}" \
+            --arg url "${{ github.event.issue.html_url }}" \
+            --arg body "${{ github.event.issue.body }}" \
+            --arg conv_id "$CONV_ID" \
+            '{
+              conversation: $conv_id,
+              stream: false,
+              agent_reference: "nautiflow",
+              input: (
+                "=== INSTRUCTIONS FOR R2D2 ===\n\n" +
+                "A new GitHub issue has been submitted to the Nautilinkno organization. " +
+                "Process it using your tools:\n\n" +
+                "1. Use GitHub MCP to read the issue and any related context if needed\n" +
+                "2. Classify: BUG, FEATURE, QUESTION, GITHUBOP, CHORE, or UNCLEAR\n" +
+                "3. For BUG or FEATURE: consult C3PO for business context and acceptance criteria\n" +
+                "4. For QUESTION: answer it and post a comment via GitHub MCP\n" +
+                "5. For GITHUBOP or CHORE: execute directly via GitHub MCP\n" +
+                "6. For UNCLEAR: post a clarifying comment via GitHub MCP\n\n" +
+                "Always use GitHub MCP to post a comment acknowledging the issue.\n" +
+                "Always add an appropriate label via GitHub MCP.\n\n" +
+                "End your response with exactly one of these signals on its own line:\n" +
+                "DEVELOP  (task defined with acceptance criteria, ready for R5D4)\n" +
+                "GITHUBOP (GitHub operation executed, no code needed)\n" +
+                "RESOLVED (question answered or chore done)\n" +
+                "BLOCKED  (needs human input)\n\n" +
+                "=== ISSUE DETAILS ===\n\n" +
+                "Repo: " + $repo + "\n" +
+                "Issue #" + $num + ": " + $title + "\n" +
+                "Opened by: " + $author + "\n" +
+                "URL: " + $url + "\n\n" +
+                "Description:\n" + $body
+              )
+            }')
+
+          echo "Payload:"
+          echo "$PAYLOAD" | jq '{conversation: .conversation, agent_reference: .agent_reference, input_preview: (.input | .[0:200])}'
+
+          RESPONSE=$(curl -s -X POST \
+            "${{ secrets.FOUNDRY_PROJECT_ENDPOINT }}/openai/v1/responses" \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "aml-user-token: $TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD")
+
+          echo "=== Response summary ==="
+          echo "$RESPONSE" | jq '{status: .status, error: .error, output_types: [.output[]? | .type]}'
+
+          REPLY=$(echo "$RESPONSE" | jq -r \
+            '[.output[] | select(.type == "message") | .content[]? | select(.type == "output_text") | .text] | last' \
+            2>/dev/null)
+
+          if [ -z "$REPLY" ] || [ "$REPLY" = "null" ]; then
+            REPLY=$(echo "$RESPONSE" | jq -r \
+              '[.output[]? | select(.type == "message") | .content[]? | .text // empty] | last' \
+              2>/dev/null)
+          fi
+
+          echo ""
+          echo "=== Workflow reply ==="
+          echo "$REPLY"
+          echo "✅ nautiflow triggered successfully"

@@ -1,0 +1,233 @@
+kind: workflow
+name: nautiflow
+description: Hybrid orchestration workflow for Nautilinkno. Phase 1 R2D2 orchestrates freely using tools. Phase 2 structured pipeline R5D4 then TC14 then 4LOM.
+
+trigger:
+  kind: OnConversationStart
+  id: trigger_wf
+  actions:
+
+    - kind: SetVariable
+      id: init_task_input
+      variable: Local.LatestMessage
+      value: =UserMessage(System.LastMessageText)
+
+    # ── PHASE 1: R2D2 FREE ORCHESTRATION ─────────────────────────────────────
+    # R2D2 reads GitHub context via MCP, consults C3PO as agent tool,
+    # then ends its response with one routing keyword:
+    #   DEVELOP  → send to structured development pipeline
+    #   GITHUBOP → send to 4LOM for direct operation
+    #   RESOLVED → task complete, no pipeline needed
+    #   BLOCKED  → needs human input
+    - kind: InvokeAzureAgent
+      id: r2d2_orchestrate
+      agent:
+        name: R2D2
+      conversationId: =System.ConversationId
+      input:
+        messages: =Local.LatestMessage
+      output:
+        messages: Local.LatestMessage
+      autoSend: false
+
+    - kind: SetVariable
+      id: store_r2d2_out
+      variable: Local.R2D2Out
+      value: =Last(Local.LatestMessage).Text
+
+    # ── PHASE 1 ROUTING ───────────────────────────────────────────────────────
+    - kind: ConditionGroup
+      id: route_after_orchestration
+      conditions:
+        - id: route_to_develop
+          condition: =!IsBlank(Find("DEVELOP", Upper(Local.R2D2Out)))
+          actions:
+            - kind: GotoAction
+              id: goto_developer
+              actionId: developer_build
+        - id: route_to_github
+          condition: =!IsBlank(Find("GITHUBOP", Upper(Local.R2D2Out)))
+          actions:
+            - kind: GotoAction
+              id: goto_githubagent
+              actionId: githubagent_direct
+        - id: route_resolved
+          condition: =!IsBlank(Find("RESOLVED", Upper(Local.R2D2Out)))
+          actions:
+            - kind: GotoAction
+              id: goto_resolved
+              actionId: end_resolved
+      elseActions:
+        - kind: GotoAction
+          id: goto_blocked
+          actionId: handle_blocked
+
+    # ── PHASE 2: STRUCTURED PIPELINE ─────────────────────────────────────────
+
+    # Step 1: R5D4 builds
+    - kind: InvokeAzureAgent
+      id: developer_build
+      agent:
+        name: R5D4
+      conversationId: =System.ConversationId
+      input:
+        messages: =Local.LatestMessage
+      output:
+        messages: Local.LatestMessage
+      autoSend: false
+
+    - kind: SetVariable
+      id: store_developer_out
+      variable: Local.R5D4Out
+      value: =Last(Local.LatestMessage).Text
+
+    # Step 2: TC14 verifies
+    - kind: InvokeAzureAgent
+      id: tester_run
+      agent:
+        name: TC14
+      conversationId: =System.ConversationId
+      input:
+        messages: =Local.LatestMessage
+      output:
+        messages: Local.LatestMessage
+      autoSend: false
+
+    - kind: SetVariable
+      id: store_test_out
+      variable: Local.TestOut
+      value: =Last(Local.LatestMessage).Text
+
+    # Step 3: Route on test outcome
+    - kind: ConditionGroup
+      id: route_on_test_outcome
+      conditions:
+        - id: test_approved
+          condition: =!IsBlank(Find("APPROVED", Upper(Local.TestOut)))
+          actions:
+            - kind: GotoAction
+              id: goto_merge
+              actionId: githubagent_merge
+      elseActions:
+        - kind: GotoAction
+          id: goto_r2d2_review
+          actionId: r2d2_review_failure
+
+    # Step 4a: Tests passed — 4LOM merges PR
+    - kind: InvokeAzureAgent
+      id: githubagent_merge
+      agent:
+        name: 4LOM
+      conversationId: =System.ConversationId
+      input:
+        messages: =Local.LatestMessage
+      output:
+        messages: Local.LatestMessage
+      autoSend: false
+
+    - kind: InvokeAzureAgent
+      id: r2d2_log_complete
+      agent:
+        name: R2D2
+      conversationId: =System.ConversationId
+      input:
+        messages: =Local.LatestMessage
+      output:
+        messages: Local.LatestMessage
+      autoSend: true
+
+    - kind: EndConversation
+      id: end_on_success
+
+    # Step 4b: Tests failed — R2D2 reviews and decides
+    # R2D2 must output DEVELOP to retry or BLOCKED to escalate
+    - kind: InvokeAzureAgent
+      id: r2d2_review_failure
+      agent:
+        name: R2D2
+      conversationId: =System.ConversationId
+      input:
+        messages: =Local.LatestMessage
+      output:
+        messages: Local.LatestMessage
+      autoSend: false
+
+    - kind: SetVariable
+      id: store_failure_review
+      variable: Local.FailureReview
+      value: =Last(Local.LatestMessage).Text
+
+    - kind: ConditionGroup
+      id: route_after_failure_review
+      conditions:
+        - id: retry_develop
+          condition: =!IsBlank(Find("DEVELOP", Upper(Local.FailureReview)))
+          actions:
+            - kind: GotoAction
+              id: retry_developer
+              actionId: developer_build
+      elseActions:
+        - kind: GotoAction
+          id: escalate_failure
+          actionId: handle_blocked
+
+    # ── GitHub-only direct path ───────────────────────────────────────────────
+    - kind: InvokeAzureAgent
+      id: githubagent_direct
+      agent:
+        name: 4LOM
+      conversationId: =System.ConversationId
+      input:
+        messages: =Local.LatestMessage
+      output:
+        messages: Local.LatestMessage
+      autoSend: false
+
+    - kind: InvokeAzureAgent
+      id: r2d2_log_github_done
+      agent:
+        name: R2D2
+      conversationId: =System.ConversationId
+      input:
+        messages: =Local.LatestMessage
+      output:
+        messages: Local.LatestMessage
+      autoSend: true
+
+    - kind: EndConversation
+      id: end_github_only
+
+    # ── Task resolved during orchestration ────────────────────────────────────
+    - kind: InvokeAzureAgent
+      id: end_resolved
+      agent:
+        name: R2D2
+      conversationId: =System.ConversationId
+      input:
+        messages: =Local.LatestMessage
+      output:
+        messages: Local.LatestMessage
+      autoSend: true
+
+    - kind: EndConversation
+      id: end_resolved_conv
+
+    # ── Blocked — surface to human ────────────────────────────────────────────
+    - kind: InvokeAzureAgent
+      id: handle_blocked
+      agent:
+        name: R2D2
+      conversationId: =System.ConversationId
+      input:
+        messages: =Local.LatestMessage
+      output:
+        messages: Local.LatestMessage
+      autoSend: true
+
+    - kind: EndConversation
+      id: end_blocked
+
+id: ""
+
+# STICKY_NOTE: {"id":"note_phase1","text":"PHASE 1 - R2D2 FREE ORCHESTRATION\nR2D2 tools: GitHub MCP + C3PO + Web Search\nRouting keywords (no colons):\n  DEVELOP  → pipeline\n  GITHUBOP → 4LOM direct\n  RESOLVED → done\n  BLOCKED  → human","x":0,"y":-220}
+# STICKY_NOTE: {"id":"note_phase2","text":"PHASE 2 - STRUCTURED PIPELINE\nR5D4 → TC14 → 4LOM merge\nOn FAIL: R2D2 reviews → DEVELOP (retry) or BLOCKED (escalate)","x":700,"y":-220}
